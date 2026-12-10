@@ -8,9 +8,13 @@
   </head>
 
   <body>
-    <div id="app">
-      <div id="game-container"></div>
-    </div>
+    <main id="app">
+      <h1 class="visually-hidden">Village Verdict</h1>
+      <!-- The canvas is visual only; the two regions below carry the same content for assistive tech. -->
+      <div id="game-container" aria-hidden="true"></div>
+      <div id="a11y-status" class="visually-hidden" role="status" aria-live="polite"></div>
+      <div id="a11y-actions" class="a11y-actions" aria-label="Game actions" role="group"></div>
+    </main>
     <script type="module" src="game.ts"></script>
   </body>
 </html>

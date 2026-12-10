@@ -3,33 +3,24 @@
   <head>
     <link rel="stylesheet" type="text/css" href="splash.css" />
     <meta charset="UTF-8" />
-    <meta
-      name="viewport"
-      content="initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, width=device-width, height=device-height, user-scalable=0"
-    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Village Verdict</title>
   </head>
   <body class="app">
-    <div class="content">
+    <main class="content">
       <h1 class="title">Village Verdict</h1>
-      <p class="description">A daily Reddit social deduction game.</p>
+      <p class="description">A social deduction game played in this post's comments.</p>
       <div class="description-block">
-        <h2 class="subtitle">How to Play</h2>
+        <h2 class="subtitle">How to play</h2>
         <ul class="instructions">
-          <li>Join today's village.</li>
-          <li>Wait for enough players.</li>
-          <li>You'll receive a secret word.</li>
-          <li>One player receives a slightly different word.</li>
-          <li>Do NOT reveal your word.</li>
-          <li>Describe it in the Reddit comments.</li>
-          <li>Read everyone's clues.</li>
-          <li>Vote for the player you believe received the different word.</li>
+          <li>Join the village and wait for enough players.</li>
+          <li>Everyone gets the same secret word except one player, whose word is slightly different.</li>
+          <li>Describe your word in the Reddit comments without saying it, and read everyone else's clues.</li>
+          <li>Vote for the player you think got the different word.</li>
         </ul>
       </div>
-    </div>
-    <div>
-      <button class="start-button" id="start-button">Join Game</button>
-    </div>
+      <button class="start-button" id="start-button" type="button">Join Game</button>
+    </main>
     <script type="module" src="splash.ts" defer></script>
   </body>
 </html>
