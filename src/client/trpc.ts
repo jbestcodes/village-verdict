@@ -1,9 +1,7 @@
 import { createTRPCUntypedClient, httpBatchLink } from '@trpc/client';
 import type { AnyRouter } from '@trpc/server';
 import { isGameState } from '../shared/gameState';
-import { isRole } from '../shared/role';
 import type {
-  CurrentPlayerRole,
   CompletedGame,
   JoinLobbyResult,
   LeaveLobbyResult,
@@ -40,10 +38,8 @@ export const trpc = {
     playAgain: {
       mutate: async (): Promise<JoinLobbyResult> => parseJoinLobbyResult(await client.mutation('lobby.playAgain')),
     },
-  },
-  role: {
-    current: {
-      query: async (): Promise<CurrentPlayerRole> => parseCurrentPlayerRole(await client.query('role.current')),
+    dismissCompletedGame: {
+      mutate: async (): Promise<LobbyState> => parseLobbyState(await client.mutation('lobby.dismissCompletedGame')),
     },
   },
   prompt: {
@@ -112,6 +108,7 @@ const parseLobbyState = (value: unknown): LobbyState => {
     !('wordRevealEndsAt' in value) ||
     !('discussionEndsAt' in value) ||
     !('completedGame' in value) ||
+    !('discussionUrl' in value) ||
     typeof value.postId !== 'string' ||
     typeof value.gameId !== 'string' ||
     !Array.isArray(value.players) ||
@@ -123,7 +120,8 @@ const parseLobbyState = (value: unknown): LobbyState => {
     !(typeof value.waitingEndsAt === 'string' || value.waitingEndsAt === null) ||
     !(typeof value.wordRevealEndsAt === 'string' || value.wordRevealEndsAt === null) ||
     !(typeof value.discussionEndsAt === 'string' || value.discussionEndsAt === null) ||
-    !(value.completedGame === null || isCompletedGame(value.completedGame))
+    !(value.completedGame === null || isCompletedGame(value.completedGame)) ||
+    !(typeof value.discussionUrl === 'string' || value.discussionUrl === null)
   ) {
     throw new Error('Invalid lobby response');
   }
@@ -145,6 +143,7 @@ const parseLobbyState = (value: unknown): LobbyState => {
     wordRevealEndsAt: value.wordRevealEndsAt,
     discussionEndsAt: value.discussionEndsAt,
     completedGame: value.completedGame,
+    discussionUrl: value.discussionUrl,
   };
 };
 
@@ -158,12 +157,14 @@ const isCompletedGame = (value: unknown): value is CompletedGame => {
     'majorityWord' in value &&
     'differentWord' in value &&
     'differentWordUsername' in value &&
+    'eliminatedUsername' in value &&
     'winningSide' in value &&
     'finishedAt' in value &&
     typeof value.gameId === 'string' &&
     typeof value.majorityWord === 'string' &&
     typeof value.differentWord === 'string' &&
     typeof value.differentWordUsername === 'string' &&
+    (typeof value.eliminatedUsername === 'string' || value.eliminatedUsername === null) &&
     (value.winningSide === 'VILLAGERS' || value.winningSide === 'IMPOSTOR') &&
     typeof value.finishedAt === 'string'
   );
@@ -208,22 +209,6 @@ const parseJoinReason = (value: object): JoinLobbyResult['reason'] => {
   throw new Error('Invalid join reason response');
 };
 
-const parseCurrentPlayerRole = (value: unknown): CurrentPlayerRole => {
-  if (typeof value !== 'object' || value === null || !('role' in value)) {
-    throw new Error('Invalid current role response');
-  }
-
-  if (value.role === null) {
-    return { role: null };
-  }
-
-  if (isRole(value.role)) {
-    return { role: value.role };
-  }
-
-  throw new Error('Invalid current role response');
-};
-
 const parseSubmitVoteResult = (value: unknown): SubmitVoteResult => {
   if (
     typeof value !== 'object' ||
@@ -246,14 +231,14 @@ const parseVotingState = (value: unknown): VotingState => {
     typeof value !== 'object' ||
     value === null ||
     !('gameState' in value) ||
-    !('alivePlayers' in value) ||
+    !('candidates' in value) ||
     !('selectedTarget' in value) ||
     !('votingEndsAt' in value) ||
     !('resultsEndsAt' in value) ||
     !('eliminatedUsername' in value) ||
     !('canVote' in value) ||
     !isGameState(value.gameState) ||
-    !Array.isArray(value.alivePlayers) ||
+    !Array.isArray(value.candidates) ||
     !(typeof value.selectedTarget === 'string' || value.selectedTarget === null) ||
     !(typeof value.votingEndsAt === 'string' || value.votingEndsAt === null) ||
     !(typeof value.resultsEndsAt === 'string' || value.resultsEndsAt === null) ||
@@ -263,13 +248,13 @@ const parseVotingState = (value: unknown): VotingState => {
     throw new Error('Invalid voting state response');
   }
 
-  if (!value.alivePlayers.every(isVotingPlayer)) {
+  if (!value.candidates.every(isVotingPlayer)) {
     throw new Error('Invalid voting player response');
   }
 
   return {
     gameState: value.gameState,
-    alivePlayers: value.alivePlayers,
+    candidates: value.candidates,
     selectedTarget: value.selectedTarget,
     votingEndsAt: value.votingEndsAt,
     resultsEndsAt: value.resultsEndsAt,

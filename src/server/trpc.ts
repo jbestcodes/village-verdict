@@ -1,5 +1,5 @@
 import { TRPCError, initTRPC } from '@trpc/server';
-import { continueWaiting, getCurrentLobby, getCurrentPlayerPrompt, getCurrentPlayerRole, getVotingState, joinCurrentLobby, leaveCurrentLobby, playAgain, submitCurrentVote } from './lobby';
+import { continueWaiting, dismissCompletedGame, getCurrentLobby, getCurrentPlayerPrompt, getVotingState, joinCurrentLobby, leaveCurrentLobby, playAgain, submitCurrentVote } from './lobby';
 
 const t = initTRPC.create();
 
@@ -20,9 +20,7 @@ export const appRouter = t.router({
     leave: t.procedure.mutation(() => leaveCurrentLobby()),
     continueWaiting: t.procedure.mutation(() => continueWaiting()),
     playAgain: t.procedure.mutation(() => playAgain()),
-  }),
-  role: t.router({
-    current: t.procedure.query(() => getCurrentPlayerRole()),
+    dismissCompletedGame: t.procedure.mutation(() => dismissCompletedGame()),
   }),
   prompt: t.router({
     current: t.procedure.query(() => getCurrentPlayerPrompt()),
