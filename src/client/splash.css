@@ -1,22 +1,29 @@
+/* Keep in step with src/client/theme.ts */
+:root {
+  --page: #17151f;
+  --text: #f8f2df;
+  --muted: #d8d1c2;
+  --primary: #d93900;
+  --primary-hover: #b83000;
+  --on-button: #ffffff;
+}
+
 * {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
-    Arial, sans-serif;
-  color: #f8f2df;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  color: var(--text);
 }
 
 .app {
   display: flex;
-  position: relative;
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  height: 100vh;
-  margin: 0;
-  gap: 16px;
-  padding: 24px;
+  min-height: 100vh;
+  padding: 16px 24px;
+  overflow-y: auto;
   background:
     linear-gradient(rgba(23, 21, 31, 0.86), rgba(23, 21, 31, 0.92)),
     url("/assets/bg.png") center / cover;
@@ -26,7 +33,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  max-width: 380px;
 }
 
 .title {
@@ -38,8 +46,7 @@
 .description {
   font-size: 1em;
   text-align: center;
-  color: #d8d1c2;
-  max-width: 360px;
+  color: var(--muted);
   line-height: 1.35;
 }
 
@@ -47,43 +54,60 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  max-width: 360px;
+  gap: 6px;
 }
 
 .subtitle {
   font-size: 1.05em;
   font-weight: 700;
-  color: #f8f2df;
 }
 
 .instructions {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   padding-left: 18px;
-  color: #d8d1c2;
+  color: var(--muted);
   font-size: 0.95em;
   line-height: 1.35;
 }
 
+.instructions li {
+  color: var(--muted);
+}
+
 .start-button {
-  background-color: #d93900;
-  color: #ffffff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  line-height: 1;
+  min-height: 44px;
+  min-width: 140px;
+  margin-top: 6px;
+  padding: 10px 22px;
   border: none;
-  padding: 6px 16px;
-  height: 28px;
-  font-size: 1.1em;
   border-radius: 12px;
+  font-size: 1.1em;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--on-button);
+  background-color: var(--primary);
   cursor: pointer;
   transition: background-color 0.2s ease;
+}
+
+.start-button:hover {
+  background-color: var(--primary-hover);
+}
+
+.start-button:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 3px;
 }
 
 .start-button:disabled {
   cursor: wait;
   opacity: 0.72;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .start-button {
+    transition: none;
+  }
 }
