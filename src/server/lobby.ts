@@ -1,34 +1,58 @@
-import { context, redis, reddit } from '@devvit/web/server';
-import { DISCUSSION_DURATION_MS, MAX_PLAYERS, MIN_PLAYERS, RESULTS_DURATION_MS, SECRET_WORD_DURATION_MS, VOTING_DURATION_MS, WAITING_DURATION_MS } from '../shared/gameConfig';
+import { context, reddit, redis } from '@devvit/web/server';
+import {
+  DISCUSSION_DURATION_MS,
+  MAX_PLAYERS,
+  MIN_PLAYERS,
+  RESULTS_DURATION_MS,
+  SECRET_WORD_DURATION_MS,
+  VOTING_DURATION_MS,
+  WAITING_DURATION_MS,
+} from '../shared/gameConfig';
 import { isGameState, type GameState } from '../shared/gameState';
-import type { CompletedGame, JoinLobbyResult, LeaveLobbyResult, LobbyPlayer, LobbyState } from '../shared/lobby';
+import type { CompletedGame, JoinLobbyResult, LeaveLobbyResult, LobbyPlayer, LobbyState, WinningSide } from '../shared/lobby';
 import type { PlayerSecretWord } from '../shared/prompt';
-import { isRole, type CurrentPlayerRole, type Role } from '../shared/role';
+import { isRole, type Role } from '../shared/role';
 import type { SubmitVoteResult, VotingPlayer, VotingState } from '../shared/voting';
-import { getNextGameState } from './gameLifecycle';
-import { getPromptPairForGame, getSecretWordForPlayer } from './promptService';
+import { getExistingPromptPairForGame, getPromptPairForGame, getSecretWordForPlayer } from './promptService';
 
-const activeGameKey = (postId: string): string => `village-verdict:active-game:${postId}`;
-const gameKey = (postId: string, gameId: string, name: string): string => `village-verdict:game:${postId}:${gameId}:${name}`;
-const lobbyKey = (postId: string, gameId: string): string => gameKey(postId, gameId, 'lobby');
-const gameStateKey = (postId: string, gameId: string): string => gameKey(postId, gameId, 'state');
-const rolesKey = (postId: string, gameId: string): string => gameKey(postId, gameId, 'roles');
-const alivePlayersKey = (postId: string, gameId: string): string => gameKey(postId, gameId, 'alive-players');
-const phaseTimerKey = (postId: string, gameId: string): string => gameKey(postId, gameId, 'phase-timer');
-const votesKey = (postId: string, gameId: string): string => gameKey(postId, gameId, 'votes');
-const votingResultKey = (postId: string, gameId: string): string => gameKey(postId, gameId, 'voting-result');
-const archiveKey = (postId: string, gameId: string): string => gameKey(postId, gameId, 'archive');
-const completedGameKey = (postId: string, username: string): string => `village-verdict:completed-game:${postId}:${username}`;
+// How it fits together
+// - Each post has one active game. When a game finishes it is archived and a fresh game replaces it.
+// - Phases advance lazily: whichever request notices a phase timer has expired moves the game on.
+// - Every phase change is claimed with HSETNX on the game's transition hash, so when several
+//   players poll at once exactly one of them performs the change.
+// - Players and votes are Redis hashes written with HSETNX, so concurrent joins and votes are never lost.
 
-type GameContext = { postId: string; gameId: string; players: LobbyPlayer[]; gameState: GameState };
-type StoredLobby = { players: LobbyPlayer[] };
-type PhaseTimer = { waitingEndsAt: string | null; readyEndsAt: string | null; secretWordEndsAt: string | null; discussionEndsAt: string | null; votingEndsAt: string | null; resultsEndsAt: string | null };
-type VotingResult = { eliminatedUsername: string | null; talliedAt: string };
-type ArchivedGame = CompletedGame & { players: LobbyPlayer[]; roles: Record<string, Role>; votes: Record<string, string>; timer: PhaseTimer };
+const KEY_PREFIX = 'village-verdict';
+const FINISHED_GAME_TTL_SECONDS = 7 * 24 * 60 * 60;
+const ARCHIVE_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+type GameRef = { postId: string; gameId: string };
+type GameContext = GameRef & { players: LobbyPlayer[]; gameState: GameState };
+type TimerName = 'waiting' | 'secretWord' | 'discussion' | 'voting' | 'results';
+type VotingResult = { eliminatedUsername: string | null; winningSide: WinningSide; talliedAt: string };
+
+const activeGameKey = (postId: string): string => `${KEY_PREFIX}:active-game:${postId}`;
+const completedGameKey = (postId: string, username: string): string => `${KEY_PREFIX}:completed-game:${postId}:${username}`;
+const gameKey = (game: GameRef, name: string): string => `${KEY_PREFIX}:game:${game.postId}:${game.gameId}:${name}`;
+
+// Hash-backed keys use new names so they never collide with the JSON strings older versions stored.
+const stateKey = (game: GameRef): string => gameKey(game, 'state');
+const playersKey = (game: GameRef): string => gameKey(game, 'player-map');
+const rolesKey = (game: GameRef): string => gameKey(game, 'role-map');
+const votesKey = (game: GameRef): string => gameKey(game, 'vote-map');
+const timersKey = (game: GameRef): string => gameKey(game, 'timer-map');
+const transitionsKey = (game: GameRef): string => gameKey(game, 'transition-map');
+const resultKey = (game: GameRef): string => gameKey(game, 'result');
+const archiveKey = (game: GameRef): string => gameKey(game, 'archive');
+const discussionUrlKey = (game: GameRef): string => gameKey(game, 'discussion-url');
+
+// ---------------------------------------------------------------------------
+// Public API (called from tRPC procedures)
+// ---------------------------------------------------------------------------
 
 export const getCurrentLobby = async (): Promise<LobbyState> => {
   const username = await getCurrentUsername();
-  const game = await syncGameState(await getActiveGame(getPostId()));
+  const game = await loadSyncedGame();
   return toLobbyState(game, username);
 };
 
@@ -36,302 +60,456 @@ export const joinCurrentLobby = async (): Promise<JoinLobbyResult> => joinActive
 
 export const playAgain = async (): Promise<JoinLobbyResult> => joinActiveGame();
 
+export const dismissCompletedGame = async (): Promise<LobbyState> => {
+  const username = await getCurrentUsername();
+  const postId = getPostId();
+  await redis.del(completedGameKey(postId, username));
+  return toLobbyState(await loadSyncedGame(), username);
+};
+
 export const leaveCurrentLobby = async (): Promise<LeaveLobbyResult> => {
   const username = await getCurrentUsername();
-  const game = await syncGameState(await getActiveGame(getPostId()));
-  const isJoined = game.players.some((player) => player.username === username);
-  if (!isJoined) return { lobby: await toLobbyState(game, username), left: false, reason: 'not_joined' };
+  const game = await loadSyncedGame();
+  if (!isPlayer(game, username)) return { lobby: await toLobbyState(game, username), left: false, reason: 'not_joined' };
   if (game.gameState !== 'WAITING') return { lobby: await toLobbyState(game, username), left: false, reason: 'started' };
 
-  const players = game.players.filter((player) => player.username !== username);
-  const gameState = getNextGameState(game.gameState, players.length);
-  const nextGame = { ...game, players, gameState };
-  await Promise.all([writeStoredLobby(nextGame), writeGameState(nextGame), resetWaitingTimer(nextGame)]);
+  await redis.hDel(playersKey(game), [username]);
+  const nextGame: GameContext = { ...game, players: game.players.filter((player) => player.username !== username) };
+  await resetWaitingTimer(nextGame);
   return { lobby: await toLobbyState(nextGame, username), left: true };
 };
 
 export const continueWaiting = async (): Promise<LobbyState> => {
   const username = await getCurrentUsername();
-  const game = await syncGameState(await getActiveGame(getPostId()));
-  if (game.gameState === 'WAITING' && game.players.length < MIN_PLAYERS) await resetWaitingTimer(game);
+  const game = await loadSyncedGame();
+  await resetWaitingTimer(game);
   return toLobbyState(game, username);
-};
-
-export const getCurrentPlayerRole = async (): Promise<CurrentPlayerRole> => {
-  const username = await getCurrentUsername();
-  const game = await syncGameState(await getActiveGame(getPostId()));
-  if (!isRoleVisibleState(game.gameState) || !game.players.some((player) => player.username === username)) return { role: null };
-  const role = (await readRoles(game))[username];
-  return isRole(role) ? { role } : { role: null };
 };
 
 export const getCurrentPlayerPrompt = async (): Promise<{ prompt: PlayerSecretWord | null }> => {
   const username = await getCurrentUsername();
-  const game = await syncGameState(await getActiveGame(getPostId()));
-  if (!isRoleVisibleState(game.gameState) || !game.players.some((player) => player.username === username)) return { prompt: null };
+  const game = await loadSyncedGame();
+  if (!isRoleVisibleState(game.gameState) || !isPlayer(game, username)) return { prompt: null };
   const role = (await readRoles(game))[username];
-  if (!isRole(role)) return { prompt: null };
+  if (!role) return { prompt: null };
   return { prompt: await getSecretWordForPlayer(game.postId, game.gameId, role) };
 };
 
 export const getVotingState = async (): Promise<VotingState> => {
   const username = await getCurrentUsername();
-  const game = await syncGameState(await getActiveGame(getPostId()));
+  const game = await loadSyncedGame();
   return buildVotingState(game, username);
 };
 
 export const submitCurrentVote = async (targetPlayer: string): Promise<SubmitVoteResult> => {
   const username = await getCurrentUsername();
-  const game = await syncGameState(await getActiveGame(getPostId()));
-  const alivePlayers = await readAlivePlayers(game);
-  const rejected = async (reason: NonNullable<SubmitVoteResult['reason']>): Promise<SubmitVoteResult> => ({ votingState: await buildVotingState(game, username), accepted: false, reason });
+  const game = await loadSyncedGame();
+  const rejected = async (reason: NonNullable<SubmitVoteResult['reason']>): Promise<SubmitVoteResult> => ({
+    votingState: await buildVotingState(game, username),
+    accepted: false,
+    reason,
+  });
+
   if (game.gameState !== 'VOTING') return rejected('not_voting');
-  if (!game.players.some((player) => player.username === username)) return rejected('not_joined');
-  if (!alivePlayers.includes(username)) return rejected('not_alive');
+  if (!isPlayer(game, username)) return rejected('not_joined');
   if (targetPlayer === username) return rejected('self_vote');
-  if (!alivePlayers.includes(targetPlayer)) return rejected('target_not_alive');
-  const votes = await readVotes(game);
-  if (username in votes) return rejected('already_submitted');
-  await writeVotes(game, { ...votes, [username]: targetPlayer });
-  return { votingState: await buildVotingState(game, username), accepted: true };
+  if (!isPlayer(game, targetPlayer)) return rejected('target_not_alive');
+
+  const added = await redis.hSetNX(votesKey(game), username, targetPlayer);
+  if (added !== 1) return rejected('already_submitted');
+
+  // Ends voting early if this was the last vote.
+  const nextGame = await syncGameState(game);
+  return { votingState: await buildVotingState(nextGame, username), accepted: true };
 };
+
+// ---------------------------------------------------------------------------
+// Joining
+// ---------------------------------------------------------------------------
 
 const joinActiveGame = async (): Promise<JoinLobbyResult> => {
   const username = await getCurrentUsername();
-  const game = await syncGameState(await getActiveGame(getPostId()));
-  const alreadyJoined = game.players.some((player) => player.username === username);
-  if (alreadyJoined) return { lobby: await toLobbyState(game, username), joined: false, reason: 'already_joined' };
-  if (game.gameState !== 'WAITING') return { lobby: await toLobbyState(game, username), joined: false, reason: 'started' };
-  if (game.players.length >= MAX_PLAYERS) return { lobby: await toLobbyState(game, username), joined: false, reason: 'full' };
-  const players = [...game.players, { username, joinedAt: new Date().toISOString() }];
-  const nextGame = { ...game, players, gameState: getNextGameState(game.gameState, players.length) };
-  await Promise.all([writeStoredLobby(nextGame), writeGameState(nextGame), resetWaitingTimer(nextGame), redis.set(completedGameKey(game.postId, username), '')]);
+  const game = await loadSyncedGame();
+  const reject = async (reason: NonNullable<JoinLobbyResult['reason']>, current: GameContext = game): Promise<JoinLobbyResult> => ({
+    lobby: await toLobbyState(current, username),
+    joined: false,
+    reason,
+  });
+
+  if (isPlayer(game, username)) return reject('already_joined');
+  if (game.gameState !== 'WAITING') return reject('started');
+  if (game.players.length >= MAX_PLAYERS) return reject('full');
+
+  const added = await redis.hSetNX(playersKey(game), username, new Date().toISOString());
+  if (added !== 1) return reject('already_joined');
+
+  // Several players may have taken the last seats in the same instant. Everyone ranks the roster
+  // the same way, so only the latest arrivals step back out.
+  const roster = await readPlayers(game);
+  if (roster.findIndex((player) => player.username === username) >= MAX_PLAYERS) {
+    await redis.hDel(playersKey(game), [username]);
+    return reject('full');
+  }
+
+  const joinedGame = await loadGame(game.postId);
+  // The round may have started between our checks and our write; if we weren't dealt in, back out.
+  if (!isPlayer(joinedGame, username)) {
+    await redis.hDel(playersKey(game), [username]);
+    return reject('started', joinedGame);
+  }
+
+  await redis.del(completedGameKey(game.postId, username));
+  await resetWaitingTimer(joinedGame);
+  // Starts the round straight away if this player reached the minimum.
+  const nextGame = await syncGameState(joinedGame);
   return { lobby: await toLobbyState(nextGame, username), joined: true };
 };
 
-const getActiveGame = async (postId: string): Promise<GameContext> => {
-  const gameId = await redis.get(activeGameKey(postId));
-  if (!gameId) return createFreshGame(postId);
-  const [storedLobby, gameState] = await Promise.all([readStoredLobby(postId, gameId), readGameState(postId, gameId)]);
-  return { postId, gameId, players: storedLobby.players, gameState };
+// ---------------------------------------------------------------------------
+// Loading and phase progression
+// ---------------------------------------------------------------------------
+
+const loadSyncedGame = async (): Promise<GameContext> => syncGameState(await loadGame(getPostId()));
+
+const loadGame = async (postId: string): Promise<GameContext> => {
+  const gameId = (await redis.get(activeGameKey(postId))) ?? (await createFirstGame(postId));
+  const ref: GameRef = { postId, gameId };
+  const [players, gameState] = await Promise.all([readPlayers(ref), readGameState(ref)]);
+  if (gameState === 'WAITING') return { ...ref, players, gameState };
+
+  // Once the round has started, the roster is whoever received a role.
+  const roles = await readRoles(ref);
+  return { ...ref, gameState, players: players.filter((player) => roles[player.username] !== undefined) };
 };
 
-const createFreshGame = async (postId: string): Promise<GameContext> => {
-  const game: GameContext = { postId, gameId: `game-${globalThis.crypto.randomUUID()}`, players: [], gameState: 'WAITING' };
-  await Promise.all([redis.set(activeGameKey(postId), game.gameId), writeStoredLobby(game), writeGameState(game), ensureWaitingTimer(game)]);
-  return game;
+const createFirstGame = async (postId: string): Promise<string> => {
+  await redis.set(activeGameKey(postId), newGameId(), { nx: true });
+  const gameId = await redis.get(activeGameKey(postId));
+  if (!gameId) throw new Error('Failed to create game');
+  return gameId;
 };
+
+const newGameId = (): string => `game-${globalThis.crypto.randomUUID()}`;
 
 const syncGameState = async (game: GameContext): Promise<GameContext> => {
-  if (game.gameState === 'READY') return syncReadyState(game);
-  if (game.gameState === 'SECRET_WORD') return syncSecretWordState(game);
-  if (game.gameState === 'DISCUSSION') return syncDiscussionState(game);
-  if (game.gameState === 'VOTING') return syncVotingState(game);
-  if (game.gameState === 'RESULTS') return syncResultsState(game);
-  if (game.gameState === 'PLAY_AGAIN') return game;
-  const gameState = getNextGameState(game.gameState, game.players.length);
-  if (gameState === game.gameState) {
-    if (gameState === 'WAITING') await ensureWaitingTimer(game);
-    return game;
+  switch (game.gameState) {
+    case 'WAITING':
+      return game.players.length >= MIN_PLAYERS ? advance(game, 'SECRET_WORD', () => startRound(game)) : game;
+    case 'READY':
+      // Not used any more; kept so games saved by older versions still move on.
+      return advance(game, 'SECRET_WORD', () => startRound(game));
+    case 'SECRET_WORD':
+      return (await hasTimerEnded(game, 'secretWord'))
+        ? advance(game, 'DISCUSSION', () => startTimer(game, 'discussion', DISCUSSION_DURATION_MS))
+        : game;
+    case 'DISCUSSION':
+      return (await hasTimerEnded(game, 'discussion'))
+        ? advance(game, 'VOTING', () => startTimer(game, 'voting', VOTING_DURATION_MS))
+        : game;
+    case 'VOTING':
+      return (await isVotingOver(game))
+        ? advance(game, 'RESULTS', async () => {
+            await tallyVotes(game);
+            await startTimer(game, 'results', RESULTS_DURATION_MS);
+          })
+        : game;
+    case 'RESULTS':
+      return (await hasTimerEnded(game, 'results')) ? finishGame(game) : game;
+    case 'PLAY_AGAIN':
+      // Not used any more; older versions left finished games parked here.
+      return finishGame(game);
   }
-  const nextGame = { ...game, gameState };
-  if (gameState === 'SECRET_WORD') {
-    await Promise.all([assignRoles(nextGame), getPromptPairForGame(game.postId, game.gameId), initializeAlivePlayers(nextGame), initializeSecretWordTimer(nextGame)]);
+};
+
+/** Moves the game to `nextState` if this request wins the claim; otherwise leaves it for the winner. */
+const advance = async (game: GameContext, nextState: GameState, work: () => Promise<void>): Promise<GameContext> => {
+  const claimed = await redis.hSetNX(transitionsKey(game), game.gameState, new Date().toISOString());
+  if (claimed !== 1) return game;
+  try {
+    await work();
+  } catch (error) {
+    // Release the claim so the next request can retry instead of the game stalling forever.
+    await redis.hDel(transitionsKey(game), [game.gameState]);
+    throw error;
   }
-  await Promise.all([writeGameState(nextGame), clearWaitingTimer(nextGame)]);
-  return nextGame;
+  await redis.set(stateKey(game), nextState);
+  return { ...game, gameState: nextState };
 };
 
-const syncReadyState = async (game: GameContext): Promise<GameContext> => {
-  const nextGame = { ...game, gameState: 'SECRET_WORD' as const };
-  await Promise.all([assignRoles(nextGame), getPromptPairForGame(game.postId, game.gameId), initializeAlivePlayers(nextGame), initializeSecretWordTimer(nextGame)]);
-  await writeGameState(nextGame);
-  return nextGame;
-};
-
-const syncSecretWordState = async (game: GameContext): Promise<GameContext> => {
-  const timer = await readPhaseTimer(game);
-  if (!timer.secretWordEndsAt) {
-    await Promise.all([initializeAlivePlayers(game), initializeSecretWordTimer(game)]);
-    return game;
-  }
-  if (new Date(timer.secretWordEndsAt).getTime() > Date.now()) return game;
-  await startDiscussion(game);
-  const nextGame = { ...game, gameState: 'DISCUSSION' as const };
-  await writeGameState(nextGame);
-  return nextGame;
-};
-
-const syncDiscussionState = async (game: GameContext): Promise<GameContext> => {
-  const timer = await readPhaseTimer(game);
-  if (!timer.discussionEndsAt) {
-    await startDiscussion(game);
-    return game;
-  }
-  if (new Date(timer.discussionEndsAt).getTime() > Date.now()) return game;
-  await startVoting(game);
-  const nextGame = { ...game, gameState: 'VOTING' as const };
-  await writeGameState(nextGame);
-  return nextGame;
-};
-
-const syncVotingState = async (game: GameContext): Promise<GameContext> => {
-  const timer = await readPhaseTimer(game);
-  if (!timer.votingEndsAt) {
-    await startVoting(game);
-    return game;
-  }
-  if (new Date(timer.votingEndsAt).getTime() > Date.now()) return game;
-  const result = await tallyVotes(game);
-  const nextGame = { ...game, gameState: 'RESULTS' as const };
-  await Promise.all([writeGameState(nextGame), startResults(game, result)]);
-  return nextGame;
-};
-
-const syncResultsState = async (game: GameContext): Promise<GameContext> => {
-  const timer = await readPhaseTimer(game);
-  if (!timer.resultsEndsAt) {
-    const result = await tallyVotes(game);
-    await startResults(game, result);
-    return game;
-  }
-  if (new Date(timer.resultsEndsAt).getTime() > Date.now()) return game;
-  const nextGame = { ...game, gameState: 'PLAY_AGAIN' as const };
-  await writeGameState(nextGame);
-  return nextGame;
-};
-
-const assignRoles = async (game: GameContext): Promise<void> => {
-  if (game.players.length === 0) return;
-  const existingRoles = await readRoles(game);
-  if (hasCompleteRoleSet(existingRoles, game.players)) return;
-  const impostorIndex = Math.floor(Math.random() * game.players.length);
-  const roles: Record<string, Role> = {};
-  game.players.forEach((player, index) => { roles[player.username] = index === impostorIndex ? 'IMPOSTOR' : 'VILLAGER'; });
-  await redis.set(rolesKey(game.postId, game.gameId), JSON.stringify(roles));
-};
-
-const initializeAlivePlayers = async (game: GameContext): Promise<void> => {
-  if ((await readAlivePlayers(game)).length > 0) return;
-  await writeAlivePlayers(game, game.players.map((player) => player.username));
-};
-
-const initializeSecretWordTimer = async (game: GameContext): Promise<void> => {
-  const timer = await readPhaseTimer(game);
-  if (timer.secretWordEndsAt) return;
-  await writePhaseTimer(game, { waitingEndsAt: null, readyEndsAt: null, secretWordEndsAt: new Date(Date.now() + SECRET_WORD_DURATION_MS).toISOString(), discussionEndsAt: null, votingEndsAt: null, resultsEndsAt: null });
-};
-
-const startDiscussion = async (game: GameContext): Promise<void> => {
-  const timer = await readPhaseTimer(game);
-  if (timer.discussionEndsAt) return;
-  await writePhaseTimer(game, { ...timer, readyEndsAt: null, secretWordEndsAt: null, discussionEndsAt: new Date(Date.now() + DISCUSSION_DURATION_MS).toISOString() });
-};
-
-const ensureWaitingTimer = async (game: GameContext): Promise<void> => {
-  if (game.gameState !== 'WAITING' || game.players.length >= MIN_PLAYERS) return;
-  const timer = await readPhaseTimer(game);
-  if (timer.waitingEndsAt) return;
-  await writePhaseTimer(game, { ...timer, waitingEndsAt: new Date(Date.now() + WAITING_DURATION_MS).toISOString() });
-};
-
-const resetWaitingTimer = async (game: GameContext): Promise<void> => {
-  if (game.gameState !== 'WAITING' || game.players.length >= MIN_PLAYERS) return;
-  const timer = await readPhaseTimer(game);
-  await writePhaseTimer(game, { ...timer, waitingEndsAt: new Date(Date.now() + WAITING_DURATION_MS).toISOString() });
-};
-
-const clearWaitingTimer = async (game: GameContext): Promise<void> => {
-  const timer = await readPhaseTimer(game);
-  if (timer.waitingEndsAt === null) return;
-  await writePhaseTimer(game, { ...timer, waitingEndsAt: null });
-};
-
-const startVoting = async (game: GameContext): Promise<void> => {
-  const [timer, alivePlayers] = await Promise.all([readPhaseTimer(game), readAlivePlayers(game)]);
-  await Promise.all([writeAlivePlayers(game, alivePlayers.length > 0 ? alivePlayers : game.players.map((player) => player.username)), writePhaseTimer(game, { ...timer, waitingEndsAt: null, readyEndsAt: null, secretWordEndsAt: null, discussionEndsAt: null, votingEndsAt: timer.votingEndsAt ?? new Date(Date.now() + VOTING_DURATION_MS).toISOString(), resultsEndsAt: null })]);
-};
-
-const startResults = async (game: GameContext, result: VotingResult): Promise<void> => {
-  const timer = await readPhaseTimer(game);
-  if (timer.resultsEndsAt) return;
+const startRound = async (game: GameContext): Promise<void> => {
   await Promise.all([
-    writeVotingResult(game, result),
-    writePhaseTimer(game, { ...timer, waitingEndsAt: null, readyEndsAt: null, secretWordEndsAt: null, discussionEndsAt: null, votingEndsAt: null, resultsEndsAt: new Date(Date.now() + RESULTS_DURATION_MS).toISOString() }),
+    assignRoles(game),
+    getPromptPairForGame(game.postId, game.gameId),
+    startTimer(game, 'secretWord', SECRET_WORD_DURATION_MS),
+    redis.hDel(timersKey(game), ['waiting']),
+    postDiscussionThread(game),
   ]);
 };
 
+/** Posts one comment per round for players to reply under, so each round's discussion stays together. */
+const postDiscussionThread = async (game: GameContext): Promise<void> => {
+  const players = game.players.map((player) => `u/${player.username}`).join(', ');
+  const text = [
+    'A new Village Verdict round has started.',
+    '',
+    `Players: ${players}`,
+    '',
+    "Reply here and describe your secret word without saying it. One of you has a slightly different word, so read the other replies and work out who before the vote.",
+  ].join('\n');
+  try {
+    const comment = await reddit.submitComment({ id: toPostId(game.postId), text });
+    const url = comment.permalink.startsWith('http') ? comment.permalink : `https://www.reddit.com${comment.permalink}`;
+    await redis.set(discussionUrlKey(game), url);
+  } catch (error) {
+    // The round still works without the thread; players fall back to the post's comments.
+    console.error('Failed to post discussion comment:', error);
+  }
+};
+
+/** Reddit post id, e.g. t3_abc123. */
+type PostId = `t3_${string}`;
+
+const toPostId = (postId: string): PostId => {
+  if (!isPostId(postId)) throw new Error(`Unexpected post id: ${postId}`);
+  return postId;
+};
+
+const isPostId = (value: string): value is PostId => value.startsWith('t3_');
+
+const assignRoles = async (game: GameContext): Promise<void> => {
+  const impostorIndex = Math.floor(Math.random() * game.players.length);
+  const roles: Record<string, Role> = {};
+  game.players.forEach((player, index) => {
+    roles[player.username] = index === impostorIndex ? 'IMPOSTOR' : 'VILLAGER';
+  });
+  await redis.hSet(rolesKey(game), roles);
+};
+
+const isVotingOver = async (game: GameContext): Promise<boolean> => {
+  if (await hasTimerEnded(game, 'voting')) return true;
+  const votes = await readVotes(game);
+  return game.players.length > 0 && game.players.every((player) => votes[player.username] !== undefined);
+};
+
 const tallyVotes = async (game: GameContext): Promise<VotingResult> => {
-  const existingResult = await readVotingResult(game);
-  if (existingResult) return existingResult;
-  const [alivePlayers, votes] = await Promise.all([readAlivePlayers(game), readVotes(game)]);
-  const validVotes = Object.entries(votes).filter(([voter, target]) => alivePlayers.includes(voter) && alivePlayers.includes(target));
-  const counts = alivePlayers.map((username) => ({ username, count: validVotes.filter(([, target]) => target === username).length }));
-  const mostVotes = counts.length === 0 ? 0 : Math.max(...counts.map((entry) => entry.count));
-  const tiedPlayers = counts.filter((entry) => entry.count === mostVotes).map((entry) => entry.username);
-  const eliminatedUsername = validVotes.length === 0 || tiedPlayers.length !== 1 ? null : tiedPlayers[0] ?? null;
-  const result: VotingResult = { eliminatedUsername, talliedAt: new Date().toISOString() };
-  await Promise.all([writeAlivePlayers(game, eliminatedUsername ? alivePlayers.filter((username) => username !== eliminatedUsername) : alivePlayers), writeVotingResult(game, result)]);
+  const [votes, roles] = await Promise.all([readVotes(game), readRoles(game)]);
+  const counts = new Map<string, number>();
+  for (const [voter, target] of Object.entries(votes)) {
+    if (voter === target || !isPlayer(game, voter) || !isPlayer(game, target)) continue;
+    counts.set(target, (counts.get(target) ?? 0) + 1);
+  }
+
+  const mostVotes = Math.max(0, ...counts.values());
+  const leaders = [...counts.entries()].filter(([, count]) => count === mostVotes).map(([username]) => username);
+  const eliminatedUsername = mostVotes > 0 && leaders.length === 1 ? (leaders[0] ?? null) : null;
+  const winningSide: WinningSide = eliminatedUsername !== null && roles[eliminatedUsername] === 'IMPOSTOR' ? 'VILLAGERS' : 'IMPOSTOR';
+
+  const result: VotingResult = { eliminatedUsername, winningSide, talliedAt: new Date().toISOString() };
+  await redis.set(resultKey(game), JSON.stringify(result));
   return result;
 };
 
+/** Archives the finished game, shows it to everyone who played, and opens a fresh lobby on the post. */
+const finishGame = async (game: GameContext): Promise<GameContext> => {
+  const claimed = await redis.hSetNX(transitionsKey(game), 'FINISHED', new Date().toISOString());
+  if (claimed !== 1) return game;
+
+  const completedGame = await buildCompletedGame(game);
+  if (completedGame) {
+    await redis.set(archiveKey(game), JSON.stringify(completedGame));
+    await redis.expire(archiveKey(game), ARCHIVE_TTL_SECONDS);
+    await Promise.all(
+      game.players.map(async (player) => {
+        const key = completedGameKey(game.postId, player.username);
+        await redis.set(key, game.gameId);
+        await redis.expire(key, ARCHIVE_TTL_SECONDS);
+      })
+    );
+  }
+
+  const nextGame: GameContext = { postId: game.postId, gameId: newGameId(), players: [], gameState: 'WAITING' };
+  await redis.set(activeGameKey(game.postId), nextGame.gameId);
+  await expireGameKeys(game);
+  return nextGame;
+};
+
+const buildCompletedGame = async (game: GameContext): Promise<CompletedGame | null> => {
+  if (game.players.length === 0) return null;
+  const [roles, storedResult, pair] = await Promise.all([
+    readRoles(game),
+    readVotingResult(game),
+    getExistingPromptPairForGame(game.postId, game.gameId),
+  ]);
+  const impostor = game.players.find((player) => roles[player.username] === 'IMPOSTOR');
+  if (!impostor || !pair) return null;
+  const result = storedResult ?? (await tallyVotes(game));
+  return {
+    gameId: game.gameId,
+    majorityWord: pair.villagerWord,
+    differentWord: pair.impostorWord,
+    differentWordUsername: impostor.username,
+    eliminatedUsername: result.eliminatedUsername,
+    winningSide: result.winningSide,
+    finishedAt: new Date().toISOString(),
+  };
+};
+
+const expireGameKeys = async (game: GameRef): Promise<void> => {
+  const keys = [stateKey, playersKey, rolesKey, votesKey, timersKey, transitionsKey, resultKey, discussionUrlKey].map((key) => key(game));
+  await Promise.all(keys.map((key) => redis.expire(key, FINISHED_GAME_TTL_SECONDS)));
+};
+
+// ---------------------------------------------------------------------------
+// Timers
+// ---------------------------------------------------------------------------
+
+const startTimer = async (game: GameRef, name: TimerName, durationMs: number): Promise<void> => {
+  await redis.hSet(timersKey(game), { [name]: new Date(Date.now() + durationMs).toISOString() });
+};
+
+/** A missing timer counts as ended, so a game can never stall waiting for one. */
+const hasTimerEnded = async (game: GameRef, name: TimerName): Promise<boolean> => {
+  const endsAt = await redis.hGet(timersKey(game), name);
+  return !endsAt || new Date(endsAt).getTime() <= Date.now();
+};
+
+const resetWaitingTimer = async (game: GameContext): Promise<void> => {
+  if (game.gameState !== 'WAITING' || game.players.length === 0 || game.players.length >= MIN_PLAYERS) return;
+  await startTimer(game, 'waiting', WAITING_DURATION_MS);
+};
+
+// ---------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------
+
 const buildVotingState = async (game: GameContext, currentUsername: string): Promise<VotingState> => {
-  const [alivePlayerNames, votes, timer, result] = await Promise.all([readAlivePlayers(game), readVotes(game), readPhaseTimer(game), readVotingResult(game)]);
-  const lobbyPlayers = game.players.map((player) => player.username);
-  const canVote = game.gameState === 'VOTING' && alivePlayerNames.includes(currentUsername);
+  const [votes, timers, result] = await Promise.all([readVotes(game), readTimers(game), readVotingResult(game)]);
   return {
     gameState: game.gameState,
-    alivePlayers: lobbyPlayers.map((username): VotingPlayer => ({ username, isCurrentUser: username === currentUsername })),
+    candidates: game.players.map((player): VotingPlayer => ({ username: player.username, isCurrentUser: player.username === currentUsername })),
     selectedTarget: votes[currentUsername] ?? null,
-    votingEndsAt: game.gameState === 'VOTING' ? timer.votingEndsAt : null,
-    resultsEndsAt: game.gameState === 'RESULTS' ? timer.resultsEndsAt : null,
-    eliminatedUsername: result?.eliminatedUsername ?? null,
-    canVote,
+    votingEndsAt: game.gameState === 'VOTING' ? (timers.voting ?? null) : null,
+    resultsEndsAt: game.gameState === 'RESULTS' ? (timers.results ?? null) : null,
+    eliminatedUsername: game.gameState === 'RESULTS' ? (result?.eliminatedUsername ?? null) : null,
+    canVote: game.gameState === 'VOTING' && isPlayer(game, currentUsername),
   };
 };
 
 const toLobbyState = async (game: GameContext, username: string): Promise<LobbyState> => {
-  const timer = await readPhaseTimer(game);
-  return { postId: game.postId, gameId: game.gameId, players: game.players, gameState: game.gameState, minPlayers: MIN_PLAYERS, maxPlayers: MAX_PLAYERS, currentUsername: username, hasJoined: game.players.some((player) => player.username === username), waitingEndsAt: game.gameState === 'WAITING' ? timer.waitingEndsAt : null, wordRevealEndsAt: game.gameState === 'SECRET_WORD' ? timer.secretWordEndsAt : null, discussionEndsAt: game.gameState === 'DISCUSSION' ? timer.discussionEndsAt : null, completedGame: await getCompletedGame(game.postId, username) };
+  const hasDiscussion = game.gameState === 'SECRET_WORD' || game.gameState === 'DISCUSSION';
+  const [timers, completedGame, discussionUrl] = await Promise.all([
+    readTimers(game),
+    getCompletedGame(game.postId, username),
+    hasDiscussion ? redis.get(discussionUrlKey(game)) : Promise.resolve(undefined),
+  ]);
+  return {
+    postId: game.postId,
+    gameId: game.gameId,
+    players: game.players,
+    gameState: game.gameState,
+    minPlayers: MIN_PLAYERS,
+    maxPlayers: MAX_PLAYERS,
+    currentUsername: username,
+    hasJoined: isPlayer(game, username),
+    waitingEndsAt: game.gameState === 'WAITING' ? (timers.waiting ?? null) : null,
+    wordRevealEndsAt: game.gameState === 'SECRET_WORD' ? (timers.secretWord ?? null) : null,
+    discussionEndsAt: game.gameState === 'DISCUSSION' ? (timers.discussion ?? null) : null,
+    completedGame,
+    discussionUrl: discussionUrl ?? null,
+  };
 };
 
 const getCompletedGame = async (postId: string, username: string): Promise<CompletedGame | null> => {
-  const completedGameId = await redis.get(completedGameKey(postId, username));
-  if (!completedGameId) return null;
-  const value = await redis.get(archiveKey(postId, completedGameId));
-  if (!value) return null;
-  const parsed: unknown = JSON.parse(value);
-  return isArchivedGame(parsed) ? { gameId: parsed.gameId, majorityWord: parsed.majorityWord, differentWord: parsed.differentWord, differentWordUsername: parsed.differentWordUsername, winningSide: parsed.winningSide, finishedAt: parsed.finishedAt } : null;
+  const gameId = await redis.get(completedGameKey(postId, username));
+  if (!gameId) return null;
+  const parsed = parseJson(await redis.get(archiveKey({ postId, gameId })));
+  return isCompletedGame(parsed) ? parsed : null;
 };
 
-const readStoredLobby = async (postId: string, gameId: string): Promise<StoredLobby> => parseStoredLobby(await redis.get(lobbyKey(postId, gameId)));
-const writeStoredLobby = async (game: GameContext): Promise<void> => { await redis.set(lobbyKey(game.postId, game.gameId), JSON.stringify({ players: game.players })); };
-const readGameState = async (postId: string, gameId: string): Promise<GameState> => { const value = await redis.get(gameStateKey(postId, gameId)); return isGameState(value) ? value : 'WAITING'; };
-const writeGameState = async (game: GameContext): Promise<void> => { await redis.set(gameStateKey(game.postId, game.gameId), game.gameState); };
-const readRoles = async (game: GameContext): Promise<Record<string, Role>> => parseRoles(await redis.get(rolesKey(game.postId, game.gameId)));
-const readAlivePlayers = async (game: GameContext): Promise<string[]> => parseStringArray(await redis.get(alivePlayersKey(game.postId, game.gameId)), game.players.map((player) => player.username));
-const writeAlivePlayers = async (game: GameContext, players: string[]): Promise<void> => { await redis.set(alivePlayersKey(game.postId, game.gameId), JSON.stringify(players)); };
-const readPhaseTimer = async (game: GameContext): Promise<PhaseTimer> => parsePhaseTimer(await redis.get(phaseTimerKey(game.postId, game.gameId)));
-const writePhaseTimer = async (game: GameContext, timer: PhaseTimer): Promise<void> => { await redis.set(phaseTimerKey(game.postId, game.gameId), JSON.stringify(timer)); };
-const readVotes = async (game: GameContext): Promise<Record<string, string>> => parseVotes(await redis.get(votesKey(game.postId, game.gameId)));
-const writeVotes = async (game: GameContext, votes: Record<string, string>): Promise<void> => { await redis.set(votesKey(game.postId, game.gameId), JSON.stringify(votes)); };
-const readVotingResult = async (game: GameContext): Promise<VotingResult | null> => parseVotingResult(await redis.get(votingResultKey(game.postId, game.gameId)));
-const writeVotingResult = async (game: GameContext, result: VotingResult): Promise<void> => { await redis.set(votingResultKey(game.postId, game.gameId), JSON.stringify(result)); };
+// ---------------------------------------------------------------------------
+// Storage helpers
+// ---------------------------------------------------------------------------
 
-const getPostId = (): string => { if (!context.postId) throw new Error('Missing Devvit post context'); return context.postId; };
-const getCurrentUsername = async (): Promise<string> => { const username = await reddit.getCurrentUsername(); if (!username) throw new Error('Missing Reddit user context'); return username; };
+const readPlayers = async (game: GameRef): Promise<LobbyPlayer[]> => {
+  const stored = await redis.hGetAll(playersKey(game));
+  return Object.entries(stored)
+    .map(([username, joinedAt]) => ({ username, joinedAt }))
+    .sort((a, b) => a.joinedAt.localeCompare(b.joinedAt) || a.username.localeCompare(b.username));
+};
+
+const readGameState = async (game: GameRef): Promise<GameState> => {
+  const value = await redis.get(stateKey(game));
+  return isGameState(value) ? value : 'WAITING';
+};
+
+const readRoles = async (game: GameRef): Promise<Record<string, Role>> => {
+  const stored = await redis.hGetAll(rolesKey(game));
+  const roles: Record<string, Role> = {};
+  for (const [username, role] of Object.entries(stored)) {
+    if (isRole(role)) roles[username] = role;
+  }
+  return roles;
+};
+
+const readVotes = async (game: GameRef): Promise<Record<string, string>> => redis.hGetAll(votesKey(game));
+
+const readTimers = async (game: GameRef): Promise<Partial<Record<TimerName, string>>> => redis.hGetAll(timersKey(game));
+
+const readVotingResult = async (game: GameRef): Promise<VotingResult | null> => {
+  const parsed = parseJson(await redis.get(resultKey(game)));
+  return isVotingResult(parsed) ? parsed : null;
+};
+
+const getPostId = (): string => {
+  if (!context.postId) throw new Error('Missing Devvit post context');
+  return context.postId;
+};
+
+const getCurrentUsername = async (): Promise<string> => {
+  const username = await reddit.getCurrentUsername();
+  if (!username) throw new Error('Missing Reddit user context');
+  return username;
+};
+
+const isPlayer = (game: GameContext, username: string): boolean => game.players.some((player) => player.username === username);
+
 const isRoleVisibleState = (state: GameState): boolean => state === 'SECRET_WORD' || state === 'DISCUSSION' || state === 'VOTING';
-const hasCompleteRoleSet = (roles: Record<string, Role>, players: LobbyPlayer[]): boolean => players.length > 0 && players.filter((player) => roles[player.username] === 'IMPOSTOR').length === 1 && players.every((player) => isRole(roles[player.username])) && Object.keys(roles).every((username) => players.some((player) => player.username === username));
-const parseStoredLobby = (value: string | null | undefined): StoredLobby => { const parsed = parseJson(value); return isStoredLobby(parsed) ? parsed : { players: [] }; };
-const parseRoles = (value: string | null | undefined): Record<string, Role> => { const parsed = parseJson(value); return isStoredRoles(parsed) ? parsed : {}; };
-const parseStringArray = (value: string | null | undefined, fallback: string[]): string[] => { const parsed = parseJson(value); return Array.isArray(parsed) && parsed.every((item) => typeof item === 'string') ? parsed : fallback; };
-const parsePhaseTimer = (value: string | null | undefined): PhaseTimer => { const parsed = parseJson(value); return isPhaseTimer(parsed) ? parsed : { waitingEndsAt: null, readyEndsAt: null, secretWordEndsAt: null, discussionEndsAt: null, votingEndsAt: null, resultsEndsAt: null }; };
-const parseVotes = (value: string | null | undefined): Record<string, string> => { const parsed = parseJson(value); return isStoredVotes(parsed) ? parsed : {}; };
-const parseVotingResult = (value: string | null | undefined): VotingResult | null => { const parsed = parseJson(value); return isVotingResult(parsed) ? parsed : null; };
-const parseJson = (value: string | null | undefined): unknown => { if (!value) return null; try { return JSON.parse(value); } catch { return null; } };
-const isStoredLobby = (value: unknown): value is StoredLobby => typeof value === 'object' && value !== null && 'players' in value && Array.isArray(value.players) && value.players.every((player) => typeof player === 'object' && player !== null && 'username' in player && 'joinedAt' in player && typeof player.username === 'string' && typeof player.joinedAt === 'string');
-const isStoredRoles = (value: unknown): value is Record<string, Role> => typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every(isRole);
-const isPhaseTimer = (value: unknown): value is PhaseTimer => typeof value === 'object' && value !== null && 'waitingEndsAt' in value && 'readyEndsAt' in value && 'secretWordEndsAt' in value && 'discussionEndsAt' in value && 'votingEndsAt' in value && 'resultsEndsAt' in value && (typeof value.waitingEndsAt === 'string' || value.waitingEndsAt === null) && (typeof value.readyEndsAt === 'string' || value.readyEndsAt === null) && (typeof value.secretWordEndsAt === 'string' || value.secretWordEndsAt === null) && (typeof value.discussionEndsAt === 'string' || value.discussionEndsAt === null) && (typeof value.votingEndsAt === 'string' || value.votingEndsAt === null) && (typeof value.resultsEndsAt === 'string' || value.resultsEndsAt === null);
-const isStoredVotes = (value: unknown): value is Record<string, string> => typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every((entry) => typeof entry === 'string');
-const isVotingResult = (value: unknown): value is VotingResult => typeof value === 'object' && value !== null && 'eliminatedUsername' in value && 'talliedAt' in value && (typeof value.eliminatedUsername === 'string' || value.eliminatedUsername === null) && typeof value.talliedAt === 'string';
-const isArchivedGame = (value: unknown): value is ArchivedGame => typeof value === 'object' && value !== null && 'gameId' in value && 'majorityWord' in value && 'differentWord' in value && 'differentWordUsername' in value && 'winningSide' in value && 'finishedAt' in value && typeof value.gameId === 'string' && typeof value.majorityWord === 'string' && typeof value.differentWord === 'string' && typeof value.differentWordUsername === 'string' && (value.winningSide === 'VILLAGERS' || value.winningSide === 'IMPOSTOR') && typeof value.finishedAt === 'string';
+
+const parseJson = (value: string | null | undefined): unknown => {
+  if (!value) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+};
+
+const isWinningSide = (value: unknown): value is WinningSide => value === 'VILLAGERS' || value === 'IMPOSTOR';
+
+const isVotingResult = (value: unknown): value is VotingResult =>
+  typeof value === 'object' &&
+  value !== null &&
+  'eliminatedUsername' in value &&
+  'winningSide' in value &&
+  'talliedAt' in value &&
+  (typeof value.eliminatedUsername === 'string' || value.eliminatedUsername === null) &&
+  isWinningSide(value.winningSide) &&
+  typeof value.talliedAt === 'string';
+
+const isCompletedGame = (value: unknown): value is CompletedGame =>
+  typeof value === 'object' &&
+  value !== null &&
+  'gameId' in value &&
+  'majorityWord' in value &&
+  'differentWord' in value &&
+  'differentWordUsername' in value &&
+  'eliminatedUsername' in value &&
+  'winningSide' in value &&
+  'finishedAt' in value &&
+  typeof value.gameId === 'string' &&
+  typeof value.majorityWord === 'string' &&
+  typeof value.differentWord === 'string' &&
+  typeof value.differentWordUsername === 'string' &&
+  (typeof value.eliminatedUsername === 'string' || value.eliminatedUsername === null) &&
+  isWinningSide(value.winningSide) &&
+  typeof value.finishedAt === 'string';

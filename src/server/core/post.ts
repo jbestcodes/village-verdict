@@ -2,6 +2,6 @@ import { reddit } from '@devvit/web/server';
 
 export const createPost = async () => {
   return await reddit.submitCustomPost({
-    title: 'village-verdict',
+    title: 'Village Verdict: one of us has a different word',
   });
 };

@@ -18,6 +18,8 @@ export type LobbyState = {
   wordRevealEndsAt: string | null;
   discussionEndsAt: string | null;
   completedGame: CompletedGame | null;
+  /** Link to this round's discussion comment, once the round has started. */
+  discussionUrl: string | null;
 };
 
 export type WinningSide = 'VILLAGERS' | 'IMPOSTOR';
@@ -27,6 +29,8 @@ export type CompletedGame = {
   majorityWord: string;
   differentWord: string;
   differentWordUsername: string;
+  /** Player the vote removed, or null when the vote tied or nobody voted. */
+  eliminatedUsername: string | null;
   winningSide: WinningSide;
   finishedAt: string;
 };

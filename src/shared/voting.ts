@@ -7,7 +7,7 @@ export type VotingPlayer = {
 
 export type VotingState = {
   gameState: GameState;
-  alivePlayers: VotingPlayer[];
+  candidates: VotingPlayer[];
   selectedTarget: string | null;
   votingEndsAt: string | null;
   resultsEndsAt: string | null;

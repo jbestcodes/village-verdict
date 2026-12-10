@@ -1,4 +1,5 @@
 import * as Phaser from 'phaser';
+import { prefersReducedMotion } from '../theme';
 
 const transitionDuration = 180;
 
@@ -14,7 +15,7 @@ export const addButtonFeedback = (
       targets: button,
       scaleX: getBaseScale() * multiplier,
       scaleY: getBaseScale() * multiplier,
-      duration,
+      duration: prefersReducedMotion() ? 0 : duration,
       ease: 'Sine.Out',
     });
   };
@@ -29,8 +30,8 @@ export const addButtonFeedback = (
         targets: button,
         scaleX: getBaseScale(),
         scaleY: getBaseScale(),
-        duration: 120,
-        delay: 70,
+        duration: prefersReducedMotion() ? 0 : 120,
+        delay: prefersReducedMotion() ? 0 : 70,
         ease: 'Back.Out',
       });
       onPress();
@@ -38,6 +39,10 @@ export const addButtonFeedback = (
 };
 
 export const fadeToScene = (scene: Phaser.Scene, sceneKey: string): void => {
+  if (prefersReducedMotion()) {
+    scene.scene.start(sceneKey);
+    return;
+  }
   scene.cameras.main.fadeOut(transitionDuration, 23, 21, 31);
   scene.cameras.main.once(Phaser.Cameras.Scene2D.Events.FADE_OUT_COMPLETE, () => {
     scene.scene.start(sceneKey);
@@ -45,10 +50,13 @@ export const fadeToScene = (scene: Phaser.Scene, sceneKey: string): void => {
 };
 
 export const fadeSceneIn = (scene: Phaser.Scene): void => {
+  if (prefersReducedMotion()) return;
   scene.cameras.main.fadeIn(transitionDuration, 23, 21, 31);
 };
 
+/** Slow background float on the menu. Skipped entirely when the player asks for reduced motion. */
 export const addAmbientDrift = (scene: Phaser.Scene, object: Phaser.GameObjects.Image): void => {
+  if (prefersReducedMotion()) return;
   scene.tweens.add({
     targets: object,
     y: object.y - 8,
