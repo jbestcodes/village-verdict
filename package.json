@@ -19,12 +19,12 @@
     "node": ">=22.2.0"
   },
   "dependencies": {
-    "@devvit/start": "0.13.11",
-    "@devvit/web": "0.13.11",
+    "@devvit/start": "0.15.9",
+    "@devvit/web": "0.15.9",
     "@hono/node-server": "2.2.0",
     "@trpc/client": "^11.18.0",
     "@trpc/server": "^11.18.0",
-    "devvit": "0.13.11",
+    "devvit": "0.15.9",
     "hono": "4.13.28",
     "phaser": "4.2.1"
   },
