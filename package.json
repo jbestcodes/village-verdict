@@ -19,18 +19,18 @@
     "node": ">=22.2.0"
   },
   "dependencies": {
-    "@devvit/start": "0.13.11",
-    "@devvit/web": "0.13.11",
+    "@devvit/start": "0.15.9",
+    "@devvit/web": "0.15.9",
     "@hono/node-server": "2.2.0",
     "@trpc/client": "^11.18.0",
     "@trpc/server": "^11.18.0",
-    "devvit": "0.13.11",
     "hono": "4.13.28",
     "phaser": "4.2.1"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@types/node": "^22.20.8",
+    "devvit": "0.15.9",
     "eslint": "10.7.0",
     "globals": "17.12.0",
     "prettier": "3.9.6",
